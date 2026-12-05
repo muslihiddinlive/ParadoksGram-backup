@@ -1,0 +1,63 @@
+name: Backup
+
+# Mirrors the PUBLIC ParadoksGram repos into refs of this repo, so a force-push or a deleted
+# branch upstream never loses history. Never add a private repo to SOURCES: this repo is public.
+#
+# Runs: right after a push (repository_dispatch, sent by BuildNoticer), every 6 hours as a
+# safety net, and by hand.
+on:
+  repository_dispatch:
+    types: [push-backup]
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One backup at a time; a running one is never cancelled.
+concurrency:
+  group: backup
+  cancel-in-progress: false
+
+env:
+  SOURCES: muslihiddinlive/ParadoksGram muslihiddinlive/ParadoksGram-Windows muslihiddinlive/ParadoksGram-linux
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONLY: ${{ github.event.client_payload.repo }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "backup-bot"
+          git config --global user.email "backup@users.noreply.github.com"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          for repo in $SOURCES; do
+            # A push event names its repo; the schedule and a manual run do all of them.
+            if [ -n "${ONLY:-}" ] && [ "${ONLY,,}" != "${repo,,}" ]; then continue; fi
+            name="${repo#*/}"
+            name="${name,,}"
+            echo "::group::$repo"
+            rm -rf work.git
+            git clone --quiet --mirror "https://github.com/$repo.git" work.git
+            cd work.git
+            # refs/keep/<repo>/<sha>: one ref per branch/tag tip. A commit with a ref can never be
+            # garbage collected, so history survives even after upstream rewrites it.
+            # refs/mirror/<repo>/...: where every branch and tag points now.
+            mapfile -t shas < <(git for-each-ref --format='%(objectname)' refs/heads refs/tags | sort -u)
+            specs=()
+            for sha in "${shas[@]}"; do specs+=("$sha:refs/keep/$name/$sha"); done
+            git push --quiet "$remote" "${specs[@]}" \
+              "+refs/heads/*:refs/mirror/$name/heads/*" \
+              "+refs/tags/*:refs/mirror/$name/tags/*"
+            echo "tips kept: ${#shas[@]}"
+            cd ..
+            rm -rf work.git
+            echo "::endgroup::"
+          done
+          echo "keep refs in total: $(git ls-remote --refs "$remote" 'refs/keep/*' | wc -l)"
