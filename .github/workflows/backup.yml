@@ -18,9 +18,11 @@ on:
 permissions:
   contents: read
 
-# One backup at a time; a running one is never cancelled.
+# One backup at a time per repo, and a running one is never cancelled. GitHub keeps only ONE
+# waiting run per group, so a single shared group would drop the earlier of two quick pushes
+# to different repos; hence the group is named after the repo that was pushed.
 concurrency:
-  group: backup
+  group: backup-${{ github.event.client_payload.repo || 'all' }}
   cancel-in-progress: false
 
 env:
