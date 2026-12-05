@@ -29,7 +29,7 @@ env:
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Mirror
         env:
@@ -43,6 +43,19 @@ jobs:
           chmod 600 ~/.ssh/backup_key
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/backup_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
           remote="git@github.com:${GITHUB_REPOSITORY}.git"
+
+          # GitHub answers "Internal Server Error" when hundreds of refs change in one push
+          # (the Windows fork has many tags), so refs go in chunks, each retried.
+          push_chunk() {
+            local attempt
+            for attempt in 1 2 3; do
+              if git push --quiet "$remote" "$@"; then return 0; fi
+              echo "push failed, retry $attempt"
+              sleep 15
+            done
+            return 1
+          }
+
           for repo in $SOURCES; do
             # A push event names its repo; the schedule and a manual run do all of them.
             if [ -n "${ONLY:-}" ] && [ "${ONLY,,}" != "${repo,,}" ]; then continue; fi
@@ -55,13 +68,20 @@ jobs:
             # refs/keep/<repo>/<sha>: one ref per branch/tag tip. A commit with a ref can never be
             # garbage collected, so history survives even after upstream rewrites it.
             # refs/mirror/<repo>/...: where every branch and tag points now.
-            mapfile -t shas < <(git for-each-ref --format='%(objectname)' refs/heads refs/tags | sort -u)
+            # Keep refs go first: the first chunk uploads the objects, later chunks are tiny.
             specs=()
+            mapfile -t shas < <(git for-each-ref --format='%(objectname)' refs/heads refs/tags | sort -u)
             for sha in "${shas[@]}"; do specs+=("$sha:refs/keep/$name/$sha"); done
-            git push --quiet "$remote" "${specs[@]}" \
-              "+refs/heads/*:refs/mirror/$name/heads/*" \
-              "+refs/tags/*:refs/mirror/$name/tags/*"
-            echo "tips kept: ${#shas[@]}"
+            while read -r ref; do
+              specs+=("+$ref:refs/mirror/$name/${ref#refs/}")
+            done < <(git for-each-ref --format='%(refname)' refs/heads refs/tags)
+            total=${#specs[@]}
+            i=0
+            while [ "$i" -lt "$total" ]; do
+              push_chunk "${specs[@]:i:50}"
+              i=$((i + 50))
+            done
+            echo "tips kept: ${#shas[@]}, refs mirrored: $((total - ${#shas[@]}))"
             cd ..
             rm -rf work.git
             echo "::endgroup::"
