@@ -5,6 +5,9 @@ name: Backup
 #
 # Runs: right after a push (repository_dispatch, sent by BuildNoticer), every 6 hours as a
 # safety net, and by hand.
+#
+# It pushes with a deploy key (secret BACKUP_DEPLOY_KEY, write access to this repo only), because
+# GitHub's built-in GITHUB_TOKEN refuses to push history that contains .github/workflows files.
 on:
   repository_dispatch:
     types: [push-backup]
@@ -13,7 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 # One backup at a time; a running one is never cancelled.
 concurrency:
@@ -30,13 +33,16 @@ jobs:
     steps:
       - name: Mirror
         env:
-          GH_TOKEN: ${{ github.token }}
+          DEPLOY_KEY: ${{ secrets.BACKUP_DEPLOY_KEY }}
           ONLY: ${{ github.event.client_payload.repo }}
         run: |
           set -euo pipefail
-          git config --global user.name "backup-bot"
-          git config --global user.email "backup@users.noreply.github.com"
-          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          [ -n "$DEPLOY_KEY" ] || { echo "::error::BACKUP_DEPLOY_KEY secret is missing"; exit 1; }
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/backup_key
+          chmod 600 ~/.ssh/backup_key
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/backup_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          remote="git@github.com:${GITHUB_REPOSITORY}.git"
           for repo in $SOURCES; do
             # A push event names its repo; the schedule and a manual run do all of them.
             if [ -n "${ONLY:-}" ] && [ "${ONLY,,}" != "${repo,,}" ]; then continue; fi
@@ -61,3 +67,4 @@ jobs:
             echo "::endgroup::"
           done
           echo "keep refs in total: $(git ls-remote --refs "$remote" 'refs/keep/*' | wc -l)"
+          rm -f ~/.ssh/backup_key
