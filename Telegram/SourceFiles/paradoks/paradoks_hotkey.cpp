@@ -172,9 +172,107 @@ public:
 
 #else // Q_OS_WIN
 
+// Linux and macOS have no RegisterHotKey, so the shortcut is caught inside the
+// app instead: it works while a ParadoksGram window has the focus. A truly
+// global shortcut would need X11 key grabs or the desktop portal, and those
+// differ from one desktop to another.
+
 [[nodiscard]] bool Register(Slot slot, uint modifiers, uint vk) {
-	return false;
+	// Nothing to register: AppFilter reads the saved values on every key press.
+	return true;
 }
+
+// Saved in the same ini keys as on Windows, but with its own bit values.
+[[nodiscard]] uint PortableModifiers(Qt::KeyboardModifiers modifiers) {
+	auto result = uint(0);
+	if (modifiers & Qt::ControlModifier) {
+		result |= 1;
+	}
+	if (modifiers & Qt::AltModifier) {
+		result |= 2;
+	}
+	if (modifiers & Qt::ShiftModifier) {
+		result |= 4;
+	}
+	if (modifiers & Qt::MetaModifier) {
+		result |= 8;
+	}
+	return result;
+}
+
+[[nodiscard]] bool IsFunctionKey(uint key) {
+	return (key >= uint(Qt::Key_F1)) && (key <= uint(Qt::Key_F24));
+}
+
+[[nodiscard]] QString PortableTitle(
+		Qt::KeyboardModifiers modifiers,
+		int key) {
+	auto title = QString();
+	if (modifiers & Qt::ControlModifier) {
+		title += u"Ctrl+"_q;
+	}
+	if (modifiers & Qt::AltModifier) {
+		title += u"Alt+"_q;
+	}
+	if (modifiers & Qt::ShiftModifier) {
+		title += u"Shift+"_q;
+	}
+	if (modifiers & Qt::MetaModifier) {
+		title += u"Meta+"_q;
+	}
+	title += QKeySequence(key).toString(QKeySequence::NativeText);
+	return title;
+}
+
+[[nodiscard]] bool Matches(Slot slot, const QKeyEvent *e) {
+	const auto &saved = Current(slot);
+	return saved.vk
+		&& (uint(e->key()) == saved.vk)
+		&& (PortableModifiers(e->modifiers()) == saved.modifiers);
+}
+
+void Trigger(Slot slot) {
+	if (slot == Slot::Ghost) {
+		ToggleGhost();
+	} else {
+		OpenHidden();
+	}
+}
+
+class AppFilter final : public QObject {
+public:
+	explicit AppFilter(QObject *parent)
+	: QObject(parent) {
+	}
+
+	bool eventFilter(QObject *watched, QEvent *event) override {
+		const auto type = event->type();
+		if (type != QEvent::KeyPress && type != QEvent::ShortcutOverride) {
+			return false;
+		}
+		const auto e = static_cast<QKeyEvent*>(event);
+		if (e->isAutoRepeat()) {
+			return false;
+		}
+		for (auto i = 0; i != int(Slot::kCount); ++i) {
+			const auto slot = Slot(i);
+			if (!Matches(slot, e)) {
+				continue;
+			}
+			if (type == QEvent::ShortcutOverride) {
+				// Claim the key, so no other shortcut of the app takes it first.
+				event->accept();
+			} else {
+				QTimer::singleShot(0, [=] {
+					Trigger(slot);
+				});
+			}
+			return true;
+		}
+		return false;
+	}
+
+};
 
 #endif // Q_OS_WIN
 
@@ -307,6 +405,9 @@ void Start() {
 #ifdef Q_OS_WIN
 	QCoreApplication::instance()->installNativeEventFilter(
 		new NativeFilter());
+#else // Q_OS_WIN
+	QCoreApplication::instance()->installEventFilter(
+		new AppFilter(QCoreApplication::instance()));
 #endif // Q_OS_WIN
 	for (auto i = 0; i != int(Slot::kCount); ++i) {
 		const auto &saved = Current(Slot(i));
@@ -348,7 +449,12 @@ void CaptureBox(
 		st::boxLabel));
 	box->addRow(object_ptr<Ui::FlatLabel>(
 		box,
+#ifdef Q_OS_WIN
 		u"Bu birikma Telegram yopiq yoki oynasi orqada bo'lsa ham ishlaydi."_q,
+#else // Q_OS_WIN
+		u"Linux va macOS'da bu birikma ParadoksGram oynasi ochiq "
+		"bo'lganda ishlaydi."_q,
+#endif // Q_OS_WIN
 		st::boxLabel));
 
 	const auto weak = QPointer<Ui::GenericBox>(box.get());
@@ -414,7 +520,38 @@ void CaptureBox(
 			changed();
 		}
 #else // Q_OS_WIN
-		status->setText(u"Bu funksiya faqat Windows'da ishlaydi."_q);
+		const auto mask = Qt::ControlModifier
+			| Qt::AltModifier
+			| Qt::ShiftModifier
+			| Qt::MetaModifier;
+		const auto modifiers = e->modifiers() & mask;
+		const auto key = uint(e->key());
+		if (!key || (!modifiers && !IsFunctionKey(key))) {
+			status->setText(
+				u"Ctrl, Alt yoki Shift bilan birga bosing."_q);
+			return;
+		}
+		const auto portable = PortableModifiers(modifiers);
+		for (auto i = 0; i != int(Slot::kCount); ++i) {
+			const auto &other = Current(Slot(i));
+			if ((Slot(i) != slot)
+				&& (other.vk == key)
+				&& (other.modifiers == portable)) {
+				status->setText(
+					u"Bu birikma boshqa amal uchun band. "
+					"Boshqasini bosing."_q);
+				return;
+			}
+		}
+		auto &saved = Current(slot);
+		saved.modifiers = portable;
+		saved.vk = key;
+		saved.title = PortableTitle(modifiers, e->key());
+		Save(slot);
+		weak->closeBox();
+		if (changed) {
+			changed();
+		}
 #endif // Q_OS_WIN
 	});
 	QCoreApplication::instance()->installEventFilter(filter);
