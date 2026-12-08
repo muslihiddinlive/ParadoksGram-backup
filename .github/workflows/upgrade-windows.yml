@@ -1,0 +1,104 @@
+name: Upgrade Windows from upstream
+
+# Merges an official tdesktop tag into ParadoksGram-Windows 'dev' with real git (the GitHub API
+# cannot resolve conflicts). It is a dry run by default: it only reports what conflicts.
+# With push=true it applies upgrade/resolve.sh from this repo (if present) and pushes the merge
+# commit to dev with the deploy key UPGRADE_DEPLOY_KEY (write access to ParadoksGram-Windows only).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Official tdesktop tag to merge'
+        required: true
+        default: 'v7.3.5'
+      push:
+        description: 'Push the merge to dev (otherwise a dry run)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upgrade-windows
+  cancel-in-progress: false
+
+env:
+  TARGET: muslihiddinlive/ParadoksGram-Windows
+  BRANCH: dev
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out this repo (resolution scripts)
+        uses: actions/checkout@v4
+        with:
+          path: tools
+          persist-credentials: false
+
+      - name: Merge
+        env:
+          TAG: ${{ inputs.tag }}
+          PUSH: ${{ inputs.push }}
+          DEPLOY_KEY: ${{ secrets.UPGRADE_DEPLOY_KEY }}
+        run: |
+          set -uo pipefail
+          git clone --quiet "https://github.com/${TARGET}.git" win
+          cd win
+          git checkout --quiet "$BRANCH"
+          git config user.name "Claude"
+          git config user.email "noreply@anthropic.com"
+          git remote add upstream https://github.com/telegramdesktop/tdesktop.git
+          git fetch --quiet --no-tags upstream "refs/tags/${TAG}:refs/tags/${TAG}"
+          tip=$(git rev-parse "${TAG}^{commit}")
+          echo "dev   : $(git rev-parse --short HEAD)"
+          echo "tag   : ${TAG} ${tip:0:7}"
+          echo "base  : $(git rev-parse --short "$(git merge-base HEAD "$tip")")"
+          echo "behind: $(git rev-list --count "HEAD..$tip")   ahead: $(git rev-list --count "$tip..HEAD")"
+
+          git merge --no-commit --no-ff "$tip" > ../merge.log 2>&1
+          merged=$?
+          echo "merge exit code: $merged"
+          echo "== conflicts =="
+          grep -E '^(CONFLICT|Automatic merge failed)' ../merge.log | head -n 300 || true
+          echo "== unmerged files: conflict hunks, size, path =="
+          git diff --name-only --diff-filter=U | while read -r f; do
+            if [ -f "$f" ]; then
+              echo "$(grep -c '^<<<<<<< ' "$f" || true) hunks, $(wc -c < "$f") bytes: $f"
+            else
+              echo "no file on disk: $f"
+            fi
+          done
+
+          if [ "$PUSH" != "true" ]; then
+            git merge --abort
+            echo "Dry run: nothing was pushed."
+            exit 0
+          fi
+
+          if [ -f ../tools/upgrade/resolve.sh ]; then
+            echo "== applying upgrade/resolve.sh =="
+            bash ../tools/upgrade/resolve.sh "$TAG" || { echo "::error::resolve.sh failed"; exit 1; }
+          fi
+          left=$(git diff --name-only --diff-filter=U)
+          if [ -n "$left" ]; then
+            echo "::error::unresolved conflicts:"
+            echo "$left"
+            exit 1
+          fi
+          if git grep -nIE '^(<<<<<<<|>>>>>>>) ' -- . ':!*.md' ':!*.txt' > ../markers.txt; then
+            echo "::error::conflict markers left in files:"
+            head -n 30 ../markers.txt
+            exit 1
+          fi
+          git commit --quiet -m "Merge upstream tdesktop ${TAG} into ${BRANCH}"
+          [ -n "$DEPLOY_KEY" ] || { echo "::error::UPGRADE_DEPLOY_KEY secret is missing"; exit 1; }
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/upgrade_key
+          chmod 600 ~/.ssh/upgrade_key
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/upgrade_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git push "git@github.com:${TARGET}.git" "HEAD:refs/heads/${BRANCH}"
+          rm -f ~/.ssh/upgrade_key
+          echo "Pushed: $(git rev-parse --short HEAD)"
