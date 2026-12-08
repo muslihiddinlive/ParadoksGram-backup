@@ -44,7 +44,9 @@ jobs:
           PUSH: ${{ inputs.push }}
           DEPLOY_KEY: ${{ secrets.UPGRADE_DEPLOY_KEY }}
         run: |
-          set -uo pipefail
+          # GitHub starts bash with -e, and a conflicting merge exits non-zero on purpose.
+          set +e
+          set -u
           git clone --quiet "https://github.com/${TARGET}.git" win
           cd win
           git checkout --quiet "$BRANCH"
@@ -62,11 +64,11 @@ jobs:
           merged=$?
           echo "merge exit code: $merged"
           echo "== conflicts =="
-          grep -E '^(CONFLICT|Automatic merge failed)' ../merge.log | head -n 300 || true
+          grep -E '^(CONFLICT|Automatic merge failed)' ../merge.log | head -n 300
           echo "== unmerged files: conflict hunks, size, path =="
           git diff --name-only --diff-filter=U | while read -r f; do
             if [ -f "$f" ]; then
-              echo "$(grep -c '^<<<<<<< ' "$f" || true) hunks, $(wc -c < "$f") bytes: $f"
+              echo "$(grep -c '^<<<<<<< ' "$f") hunks, $(wc -c < "$f") bytes: $f"
             else
               echo "no file on disk: $f"
             fi
@@ -93,12 +95,12 @@ jobs:
             head -n 30 ../markers.txt
             exit 1
           fi
-          git commit --quiet -m "Merge upstream tdesktop ${TAG} into ${BRANCH}"
+          git commit --quiet -m "Merge upstream tdesktop ${TAG} into ${BRANCH}" || exit 1
           [ -n "$DEPLOY_KEY" ] || { echo "::error::UPGRADE_DEPLOY_KEY secret is missing"; exit 1; }
           mkdir -p ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/upgrade_key
           chmod 600 ~/.ssh/upgrade_key
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/upgrade_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-          git push "git@github.com:${TARGET}.git" "HEAD:refs/heads/${BRANCH}"
+          git push "git@github.com:${TARGET}.git" "HEAD:refs/heads/${BRANCH}" || { rm -f ~/.ssh/upgrade_key; exit 1; }
           rm -f ~/.ssh/upgrade_key
           echo "Pushed: $(git rev-parse --short HEAD)"
