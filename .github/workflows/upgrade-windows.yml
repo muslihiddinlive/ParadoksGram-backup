@@ -74,6 +74,19 @@ jobs:
             fi
           done
 
+          # Show every conflict hunk with a few lines around it (only files with markers).
+          git diff --name-only --diff-filter=U | while read -r f; do
+            [ -f "$f" ] || continue
+            grep -q '^<<<<<<< ' "$f" || continue
+            echo "================ $f ================"
+            grep -n '^<<<<<<< ' "$f" | cut -d: -f1 | while read -r start; do
+              end=$(awk -v s="$start" 'NR>s && /^>>>>>>> /{print NR; exit}' "$f")
+              from=$((start > 6 ? start - 6 : 1))
+              sed -n "${from},$((end + 6))p" "$f"
+              echo "---------------- (end of hunk at line $start) ----------------"
+            done
+          done
+
           if [ "$PUSH" != "true" ]; then
             git merge --abort
             echo "Dry run: nothing was pushed."
