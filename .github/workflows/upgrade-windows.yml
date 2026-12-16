@@ -4,17 +4,26 @@ name: Upgrade Windows from upstream
 # cannot resolve conflicts). It is a dry run by default: it only reports what conflicts.
 # With push=true it applies upgrade/resolve.sh from this repo (if present) and pushes the merge
 # commit to dev with the deploy key UPGRADE_DEPLOY_KEY (write access to ParadoksGram-Windows only).
+# Dry run: hunks=true prints the conflicting blocks, only=<regex> narrows that to some files.
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: 'Official tdesktop tag to merge'
         required: true
-        default: 'v7.3.5'
+        default: 'v7.5.3'
       push:
         description: 'Push the merge to dev (otherwise a dry run)'
         type: boolean
         default: false
+      hunks:
+        description: 'Dry run: print the conflicting blocks'
+        type: boolean
+        default: false
+      only:
+        description: 'Dry run: regex, print blocks only for files whose path matches'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -42,6 +51,8 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           PUSH: ${{ inputs.push }}
+          HUNKS: ${{ inputs.hunks }}
+          ONLY: ${{ inputs.only }}
           DEPLOY_KEY: ${{ secrets.UPGRADE_DEPLOY_KEY }}
         run: |
           # GitHub starts bash with -e, and a conflicting merge exits non-zero on purpose.
@@ -63,8 +74,8 @@ jobs:
           git merge --no-commit --no-ff "$tip" > ../merge.log 2>&1
           merged=$?
           echo "merge exit code: $merged"
-          echo "== conflicts =="
-          grep -E '^(CONFLICT|Automatic merge failed)' ../merge.log | head -n 300
+          echo "== conflicts (kind: path) =="
+          grep -E '^(CONFLICT|Automatic merge failed)' ../merge.log | sed -E 's/^CONFLICT \(([^)]*)\): (Merge conflict in |)//' | head -n 400
           echo "== unmerged files: conflict hunks, size, path =="
           git diff --name-only --diff-filter=U | while read -r f; do
             if [ -f "$f" ]; then
@@ -73,19 +84,21 @@ jobs:
               echo "no file on disk: $f"
             fi
           done
+          echo "== total unmerged: $(git diff --name-only --diff-filter=U | wc -l)"
 
-          # Show every conflict hunk with a few lines around it (only files with markers).
-          git diff --name-only --diff-filter=U | while read -r f; do
-            [ -f "$f" ] || continue
-            grep -q '^<<<<<<< ' "$f" || continue
-            echo "================ $f ================"
-            grep -n '^<<<<<<< ' "$f" | cut -d: -f1 | while read -r start; do
-              end=$(awk -v s="$start" 'NR>s && /^>>>>>>> /{print NR; exit}' "$f")
-              from=$((start > 6 ? start - 6 : 1))
-              sed -n "${from},$((end + 6))p" "$f"
-              echo "---------------- (end of hunk at line $start) ----------------"
+          if [ "$HUNKS" = "true" ]; then
+            git diff --name-only --diff-filter=U | grep -E "${ONLY:-.}" | while read -r f; do
+              [ -f "$f" ] || continue
+              grep -q '^<<<<<<< ' "$f" || continue
+              echo "================ $f ================"
+              grep -n '^<<<<<<< ' "$f" | cut -d: -f1 | while read -r start; do
+                end=$(awk -v s="$start" 'NR>s && /^>>>>>>> /{print NR; exit}' "$f")
+                from=$((start > 4 ? start - 4 : 1))
+                sed -n "${from},$((end + 3))p" "$f"
+                echo "---------------- (end of hunk at line $start) ----------------"
+              done
             done
-          done
+          fi
 
           if [ "$PUSH" != "true" ]; then
             git merge --abort
