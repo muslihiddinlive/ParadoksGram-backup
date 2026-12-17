@@ -1,10 +1,10 @@
 name: Upgrade Windows from upstream
 
 # Merges an official tdesktop tag into ParadoksGram-Windows 'dev' with real git (the GitHub API
-# cannot resolve conflicts). It is a dry run by default: it only reports what conflicts.
-# With push=true it applies upgrade/resolve.sh from this repo (if present) and pushes the merge
-# commit to dev with the deploy key UPGRADE_DEPLOY_KEY (write access to ParadoksGram-Windows only).
-# Dry run: hunks=true prints the conflicting blocks, only=<regex> narrows that to some files.
+# cannot resolve conflicts). It is a dry run by default: upgrade/resolve.sh is applied, the
+# result is reported and nothing is pushed. With push=true the merge commit is pushed to dev with
+# the deploy key UPGRADE_DEPLOY_KEY (write access to ParadoksGram-Windows only).
+# Dry run: hunks=true prints the conflict blocks that are still left, only=<regex> narrows that.
 on:
   workflow_dispatch:
     inputs:
@@ -17,7 +17,7 @@ on:
         type: boolean
         default: false
       hunks:
-        description: 'Dry run: print the conflicting blocks'
+        description: 'Dry run: print the conflict blocks that are left'
         type: boolean
         default: false
       only:
@@ -72,14 +72,17 @@ jobs:
           echo "behind: $(git rev-list --count "HEAD..$tip")   ahead: $(git rev-list --count "$tip..HEAD")"
 
           git merge --no-commit --no-ff "$tip" > ../merge.log 2>&1
-          merged=$?
-          echo "merge exit code: $merged"
-          echo "== conflicts (kind: path) =="
-          grep -E '^(CONFLICT|Automatic merge failed)' ../merge.log | sed -E 's/^CONFLICT \(([^)]*)\): (Merge conflict in |)//' | head -n 400
-          echo "== unmerged files: conflict hunks, size, path =="
+          echo "merge exit code: $?  (unmerged before resolve.sh: $(git diff --name-only --diff-filter=U | wc -l))"
+
+          if [ -f ../tools/upgrade/resolve.sh ]; then
+            echo "== applying upgrade/resolve.sh =="
+            bash ../tools/upgrade/resolve.sh "$TAG" || { echo "::error::resolve.sh failed"; exit 1; }
+          fi
+
+          echo "== unmerged files left: conflict blocks, size, path =="
           git diff --name-only --diff-filter=U | while read -r f; do
             if [ -f "$f" ]; then
-              echo "$(grep -c '^<<<<<<< ' "$f") hunks, $(wc -c < "$f") bytes: $f"
+              echo "$(grep -c '^<<<<<<< ' "$f") blocks, $(wc -c < "$f") bytes: $f"
             else
               echo "no file on disk: $f"
             fi
@@ -95,7 +98,7 @@ jobs:
                 end=$(awk -v s="$start" 'NR>s && /^>>>>>>> /{print NR; exit}' "$f")
                 from=$((start > 4 ? start - 4 : 1))
                 sed -n "${from},$((end + 3))p" "$f"
-                echo "---------------- (end of hunk at line $start) ----------------"
+                echo "---------------- (end of block at line $start) ----------------"
               done
             done
           fi
@@ -106,10 +109,6 @@ jobs:
             exit 0
           fi
 
-          if [ -f ../tools/upgrade/resolve.sh ]; then
-            echo "== applying upgrade/resolve.sh =="
-            bash ../tools/upgrade/resolve.sh "$TAG" || { echo "::error::resolve.sh failed"; exit 1; }
-          fi
           left=$(git diff --name-only --diff-filter=U)
           if [ -n "$left" ]; then
             echo "::error::unresolved conflicts:"

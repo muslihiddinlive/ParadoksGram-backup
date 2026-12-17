@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Resolves the known conflicts of merging an official tdesktop tag into ParadoksGram-Windows 'dev'.
-# The upgrade workflow runs it inside the merge in progress (cwd = the Windows repo checkout).
-# Anything it does not know about stays unresolved, and the workflow then refuses to push.
+# The upgrade workflow runs it inside the merge in progress (cwd = the Windows repo checkout), in
+# a dry run as well. Anything it does not know about stays unresolved, and the workflow then
+# refuses to push.
 set -u
 
 TAG="${1:-}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 echo "resolve.sh for ${TAG:-?}"
 
 is_unmerged() {
@@ -24,23 +26,16 @@ keep_fork_side() {
   echo "kept the fork side of the conflict block in $f"
 }
 
-# Keep both sides of every conflict block (for blocks that are just two added lines).
-keep_both() {
-  local f="$1"
-  awk '
-    /^<<<<<<< /    { next }
-    /^=======\r?$/ { next }
-    /^>>>>>>> /    { next }
-    { print }
-  ' "$f" > "$f.resolved" && mv "$f.resolved" "$f" && git add -- "$f"
-  echo "kept both sides of the conflict block in $f"
-}
-
-# 1. The fork deleted the upstream workflows on purpose (only the paradoks-* ones are kept).
-#    When upstream modified one of them, keep it deleted.
-git status --porcelain | awk '$1 == "DU" { print $2 }' | while read -r f; do
-  echo "keep deleted: $f"
-  git rm -q -f -- "$f"
+# 1. Workflows. The fork keeps only its own (paradoks-*, mac-gate, win7-gate). When upstream
+#    modified one the fork deleted, it stays deleted; when both added the same name, the fork's wins.
+git diff --name-only --diff-filter=U | grep '^\.github/workflows/' | while read -r f; do
+  if git cat-file -e "HEAD:$f" 2>/dev/null; then
+    echo "workflow, keep the fork's version: $f"
+    git checkout --ours -- "$f" && git add -- "$f"
+  else
+    echo "workflow, keep deleted: $f"
+    git rm -q -f -- "$f"
+  fi
 done
 
 # Upstream may also have ADDED workflows since: drop every workflow that dev did not have.
@@ -50,10 +45,12 @@ git ls-files .github/workflows | LC_ALL=C sort | LC_ALL=C comm -13 ../dev-workfl
   git rm -q -f -- "$f"
 done
 
-# 2. Telegram/CMakeLists.txt: the fork's linker flag (/MAP) wins in its one block.
-if is_unmerged Telegram/CMakeLists.txt; then
-  keep_fork_side Telegram/CMakeLists.txt
-fi
+# 2. Files that BOTH sides added (the fork once copied new upstream files into dev): they are
+#    upstream's own files, so upstream's final version wins.
+git status --porcelain | awk '$1 == "AA" { print $2 }' | while read -r f; do
+  echo "added by both, take upstream's version: $f"
+  git checkout --theirs -- "$f" && git add -- "$f"
+done
 
 # 3. Telegram.rc: the fork's names (ParadoksGram), but the version numbers follow the tag.
 rc=Telegram/Resources/winrc/Telegram.rc
@@ -67,12 +64,18 @@ if is_unmerged "$rc"; then
   fi
 fi
 
-# 4. apiwrap.cpp: both sides are #include lines (the fork's paradoks_ghost.h and upstream's
-#    new tgw_storage.h), both are needed.
-if is_unmerged Telegram/SourceFiles/apiwrap.cpp; then
-  keep_both Telegram/SourceFiles/apiwrap.cpp
-fi
+# 4. Blocks that are only #include lines: keep both sides.
+git diff --name-only --diff-filter=U | grep -v '^\.github/' | while read -r f; do
+  [ -f "$f" ] || continue
+  had=$(grep -c '^<<<<<<< ' "$f")
+  [ "$had" -gt 0 ] || continue
+  python3 "$HERE/resolve_includes.py" "$f"
+  if ! grep -q '^<<<<<<< ' "$f"; then
+    git add -- "$f"
+    echo "fully resolved: $f"
+  fi
+done
 
-echo "== still unmerged after resolve.sh =="
-git diff --name-only --diff-filter=U
+echo "== still unmerged after resolve.sh: $(git diff --name-only --diff-filter=U | wc -l) =="
+git status --porcelain | grep -E '^(DD|AU|UD|UA|DU|AA|UU) ' | awk '{print $1}' | sort | uniq -c
 exit 0
